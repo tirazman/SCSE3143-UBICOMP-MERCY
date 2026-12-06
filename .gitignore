@@ -1,0 +1,13 @@
+# build output
+**/build/
+nto/*/o*
+*.o
+# editor and OS files
+.vscode/*.log
+.vscode/ipch/
+*.swp
+.DS_Store
+Thumbs.db
+# large traces (use "git add -f file.kev" to keep a chosen one)
+*.kev
+# logs/ folders are kept by their .gitkeep files
