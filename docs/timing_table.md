@@ -1,12 +1,18 @@
 # Timing parameters
-Values marked "measure" must come from your own QNX runs.
+"measure" = fill in from your own QNX run. Do not guess.
 
-| Module | Task | Ti (ms) | Ci (ms) | Di (ms) | Pi |
+| Module | Task | Ti (ms) | Ci (us) | Di (ms) | Pi |
 |---|---|---|---|---|---|
-| sensor_node | producer | 10 | measure (.kev) | 10 | 26 |
-| sensor_node | consumer / fall detection | 10 | measure (CSV wcet) | 10 | 25 |
-| sensor_node | stress (test load) | 500 | 30 (set) | 500 | 20 |
-| sensor_node | gps_logger | about 500 | 4 (set) | 500 | 10 |
+| sensor_node | producer | 10 | measure (see below) | 10 | 26 |
+| sensor_node | consumer / fall detection | 10 | measure (see below) | 10 | 25 |
+| sensor_node | stress (test load) | 500 | 30000 (set) | 500 | 20 |
+| sensor_node | gps_logger | 500 | 4000 (set) | 500 | 10 |
 | actuator_ctrl | Member 2 | TODO | TODO | TODO | TODO |
-| ipc_security_broker | Member 3 | TODO | TODO | TODO | TODO |
-| telemetry_genai_client | Member 4 | TODO | TODO | TODO | TODO |
+| security_broker | Member 3 | TODO | TODO | TODO | TODO |
+| telemetry | Member 4 | TODO | TODO | TODO | TODO |
+
+Ci = WCET = the largest processing time seen in the run (ClockCycles).
+Producer Ci covers simulate() and the ring buffer write, and excludes the demo sleep and lock wait.
+Consumer Ci covers the filter and fall check,
+and excludes lock waiting and message sending. Also check these numbers against the
+sample_start / sample_end markers in the .kev trace.
