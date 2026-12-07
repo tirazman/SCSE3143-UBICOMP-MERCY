@@ -1,22 +1,6 @@
 // sensor_node/sensor_node.cpp
 //   Member 1: Edge Sensor & Context-Awareness (producer, consumer, stress, gps_logger)
-//   Member 2: Hard Real-Time Actuator & Safety Lead (actuator_ctrl, watchdog)
-//
-// Threads (QNX: bigger number = higher priority, all SCHED_FIFO)
-//   actuator_ctrl 30  hard real-time SOS actuator on fall/pulse  (HIGHEST - Member 2)
-//   watchdog      29  monitors sensor/consumer liveness          (SAFETY  - Member 2)
-//   main          28  process initialization & join
-//   producer      26  100 Hz timer: simulates IMU (+1 Hz GPS), writes the ring buffer
-//   consumer      25  reads ring buffer, context-aware filter, fall detection, alerts (HIGH)
-//   stress        20  busy CPU work, uses no lock                                     (MEDIUM)
-//   gps_logger    10  reads the shared GPS location while holding g_loc_mutex         (LOW)
-//
-// Two separate hazards, each with its own lock:
-//   g_ring_mutex -> ring buffer  -> RACE CONDITION     (fix: take the lock)
-//   g_loc_mutex  -> GPS location -> PRIORITY INVERSION (fix: PTHREAD_PRIO_INHERIT)
-//
-// BASELINE (-DBASELINE): ring buffer NOT locked, g_loc_mutex = PTHREAD_PRIO_NONE.
-// RESOLUTION (default) : ring buffer locked, both mutexes = PTHREAD_PRIO_INHERIT.
+//   Member 2 hooks -> actuator_safety.h / actuator_safety.cpp (actuator_ctrl, watchdog)
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +24,7 @@
 #include <sys/trace.h>      // TraceEvent: user markers for the System Profiler
 
 #include "uc_mercy_ipc.h"
+#include "actuator_safety.h" // [Member 2 Hook 1]
 
 using namespace std;
 
@@ -79,22 +64,19 @@ const int64_t GPS_STALE_NS      = 1500000000LL;   // no good fix for 1.5 s = sta
 const double  BASE_LAT = 1.5593, BASE_LON = 103.6381;   // simulated user (UTM Skudai)
 const double  METERS_PER_DEG = 111320.0;
 
-// Concurrency demo values (Pi) - Member 2 holds highest SCHED_FIFO priorities
-const int  PRIO_ACTUATOR = 30, PRIO_WATCHDOG = 29,
-           PRIO_MAIN = 28, PRIO_PRODUCER = 26, PRIO_CONSUMER = 25,
+// Concurrency demo values (Pi)
+const int  PRIO_MAIN = 28, PRIO_PRODUCER = 26, PRIO_CONSUMER = 25,
            PRIO_STRESS = 20, PRIO_LOGGER = 10;
-
 const int  LOGGER_PERIOD_MS = 500;
 const int  LOGGER_HOLD_MS   = 4;        // CPU time spent holding the lock
 const int  STRESS_MS        = 30;       // CPU time of the medium thread
 const int  WIDEN_EVERY      = 10;       // every 10th write is slowed down (race)
 const long WIDEN_NS         = 200000;
-const int  WATCHDOG_MS      = 250;      // Watchdog checks liveness every 250 ms
 const bool GPS_IN_FIRST_HALF = false;
 
 const int      TOTAL_SAMPLES = RUN_SECONDS * 1000 / PERIOD_MS;
 const int      TIMER_PULSE   = _PULSE_CODE_MINAVAIL + 10;
-const uint64_t RETRY_NS      = 1000000000ull;
+const uint64_t RETRY_NS      = 1000000000ull;   // retry name_open at most once per second
 
 #ifdef BASELINE
 const char* const MODE_NAME = "baseline";
@@ -103,40 +85,40 @@ const char* const MODE_NAME = "resolution";
 #endif
 
 // ===================== DATA TYPES =====================
-enum Fault    { NONE = 0, SPIKE = 1, DROPOUT = 2, STUCK = 3 };
-enum GpsFault { GPS_OK = 0, GPS_NOFIX = 1, GPS_JUMP = 2 };
-enum Ctx      { STANDING = 0, FREE_FALL = 1, IMPACT = 2, LYING = 3 };
+enum Fault    { NONE = 0, SPIKE = 1, DROPOUT = 2, STUCK = 3 };   // IMU faults
+enum GpsFault { GPS_OK = 0, GPS_NOFIX = 1, GPS_JUMP = 2 };       // GPS faults
+enum Ctx      { STANDING = 0, FREE_FALL = 1, IMPACT = 2, LYING = 3 };   // context
 const char* const CTX_NAME[4] = {"STANDING", "FREE_FALL", "IMPACT", "LYING"};
 enum Broker   { BR_NONE = 0, BR_OK = 1, BR_REJECTED = 2, BR_NO_BROKER = 3, BR_ERROR = 4 };
 const char* const BROKER_TXT[5] = {"none", "ok", "rejected", "no_broker", "error"};
 
 struct Sample {
-    uint32_t seq_begin;
-    uint64_t release_ns;
-    uint64_t wake_ns;
-    int64_t  period_ns;
-    float    ax, ay, az;
-    float    gx, gy, gz;
-    int      gps_new;
-    int      gps_valid;
-    double   glat, glon;
-    uint32_t seq_end;
+    uint32_t seq_begin;                // written first
+    uint64_t release_ns;               // nominal release time
+    uint64_t wake_ns;                  // when the producer really woke up
+    int64_t  period_ns;                // wake-to-wake time
+    float    ax, ay, az;               // accelerometer (g)
+    float    gx, gy, gz;               // gyroscope (deg/s)
+    int      gps_new;                  // 1 = a GPS fix arrives with this sample
+    int      gps_valid;                // 0 = "no fix"
+    double   glat, glon;               // the GPS fix
+    uint32_t seq_end;                  // written last (differs = torn sample)
 };
 
-struct SharedLoc {
+struct SharedLoc {                     // last ACCEPTED location, shared with gps_logger
     double   lat, lon;
-    uint64_t good_ns;
+    uint64_t good_ns;                  // time of the last accepted fix
     uint32_t fixes;
 };
 
-struct Row {
+struct Row {                           // one CSV line
     uint32_t n;
     uint64_t release, wake;
     int64_t  period, jitter, exec, loc_wait, response;
     float    ax, ay, az, gmag;
     int      ctx, fault_det, gps_fault_det, gps_stale;
     int      fall, broker, corrupt, miss;
-    int      naive_fr;
+    int      naive_fr;                 // context-free filter would reject a GOOD sample
     const char* pulse;
 };
 
@@ -145,30 +127,17 @@ Sample g_ring[BUFFER_SIZE];
 atomic<unsigned> g_head{0}, g_tail{0};
 SharedLoc g_loc = {BASE_LAT, BASE_LON, 0, 0};
 pthread_mutex_t g_ring_mutex;           // protects the ring buffer  (race condition)
-pthread_mutex_t g_loc_mutex;            // protects g_loc + actuator (priority inversion)
-sem_t g_data_sem, g_stress_sem;
+pthread_mutex_t g_loc_mutex;            // protects g_loc            (priority inversion)
+sem_t g_data_sem, g_stress_sem;         // signal / wait
 atomic<bool> g_stop{false};
 uint64_t g_start_ns = 0;
-int64_t  g_prod_ci[TOTAL_SAMPLES];
-int64_t  g_prod_total[TOTAL_SAMPLES];
-volatile uint32_t g_logger_seen = 0;
-
-// Member 2: Actuator condition variable & Watchdog liveness state
-pthread_cond_t g_act_cond = PTHREAD_COND_INITIALIZER;
-bool           g_act_pending = false;
-int            g_act_code    = 0;
-int            g_act_value   = 0;
-uint64_t       g_act_trigger_ns = 0;
-
-atomic<uint32_t> g_heartbeat{0};        // Incremented by consumer loop
-int64_t g_act_wcet_ns = 0;              // Worst-Case Execution Time of actuator
-int64_t g_act_max_resp_ns = 0;          // Worst-case response latency of actuator
-int     g_act_count = 0;
-int     g_wd_alerts = 0;
+int64_t  g_prod_ci[TOTAL_SAMPLES];      // producer Ci: the work only (no demo sleep, no lock wait)
+int64_t  g_prod_total[TOTAL_SAMPLES];   // producer start to end, incl. sleep and lock wait
+volatile uint32_t g_logger_seen = 0;    // gps_logger "writes" this to its history
 
 void ring_lock() {
 #ifndef BASELINE
-    pthread_mutex_lock(&g_ring_mutex);
+    pthread_mutex_lock(&g_ring_mutex);     // [RACE: FIX]
 #endif
 }
 void ring_unlock() {
@@ -242,7 +211,7 @@ double tilt_deg(double ax, double ay, double az) {
 
 // ---- System Profiler markers ----
 const int EV_SAMPLE_START = 1, EV_SAMPLE_END = 2, EV_LOCK_WAIT = 3,
-          EV_LOCK_GOT = 4, EV_FALL = 5, EV_ACTUATOR_FIRE = 6;
+          EV_LOCK_GOT = 4, EV_FALL = 5;
 
 void trace_mark(int code, const char* what, uint32_t n) {
 #ifdef _NTO_TRACE_INSERTUSRSTREVENT
@@ -430,26 +399,17 @@ int link_get(Link& l) {
     return l.coid;
 }
 
-// Wakes Member 2's hard real-time actuator_ctrl thread via condition variable + QNX Pulse
 const char* send_pulse(int code, int value) {
-    uint64_t t_trig = now_ns();
-
-    // Signal Member 2's actuator_ctrl thread (uses g_loc_mutex for priority inheritance)
-    pthread_mutex_lock(&g_loc_mutex);
-    g_act_code       = code;
-    g_act_value      = value;
-    g_act_trigger_ns = t_trig;
-    g_act_pending    = true;
-    pthread_cond_signal(&g_act_cond);
-    pthread_mutex_unlock(&g_loc_mutex);
+    actuator_trigger(code, value, g_loc.lat, g_loc.lon); // [Member 2 Hook 2]
 
     int coid = link_get(g_actuator);
     if (coid != -1) {
-        if (MsgSendPulse(coid, PRIO_ACTUATOR, code, value) != -1) return "yes";
+        if (MsgSendPulse(coid, PRIO_CONSUMER, code, value) != -1) return "yes";
         name_close(coid);
         g_actuator.coid = -1;
     }
-    return "cond_var";
+    log_event("pulse would be sent (code %d, value %d)", code, value);
+    return "fallback";
 }
 
 int send_alert(ubicomp::AlertType type, uint32_t seq, float peak,
@@ -485,72 +445,6 @@ int send_alert(ubicomp::AlertType type, uint32_t seq, float peak,
         return BR_REJECTED;
     }
     return BR_OK;
-}
-
-// ===================== MEMBER 2: HARD REAL-TIME ACTUATOR (PRIO 30) =====================
-void* actuator_ctrl(void*) {
-    setup_thread(PRIO_ACTUATOR); // Highest SCHED_FIFO priority (30)
-
-    while (true) {
-        pthread_mutex_lock(&g_loc_mutex);
-        while (!g_act_pending && !g_stop) {
-            pthread_cond_wait(&g_act_cond, &g_loc_mutex);
-        }
-        if (g_stop && !g_act_pending) {
-            pthread_mutex_unlock(&g_loc_mutex);
-            break;
-        }
-
-        // Measure WCET & response latency in nanoseconds
-        uint64_t c0 = ClockCycles();
-        int64_t resp_ns = static_cast<int64_t>(now_ns() - g_act_trigger_ns);
-        int code  = g_act_code;
-        int value = g_act_value;
-        SharedLoc loc = g_loc;
-        g_act_pending = false;
-
-        trace_mark(EV_ACTUATOR_FIRE, "actuator_fire", static_cast<uint32_t>(value));
-
-        if (code == ubicomp::PULSE_FALL_DETECTED) {
-            log_event("[ACTUATOR prio=%d] EMERGENCY SOS! peak=%.2fg loc=(%.4f,%.4f) resp=%lld ns",
-                      PRIO_ACTUATOR, value / 1000.0, loc.lat, loc.lon,
-                      static_cast<long long>(resp_ns));
-        } else if (code == ubicomp::PULSE_ANOMALY) {
-            log_event("[ACTUATOR prio=%d] ANOMALY WARNING sample=%d resp=%lld ns",
-                      PRIO_ACTUATOR, value, static_cast<long long>(resp_ns));
-        } else {
-            log_event("[ACTUATOR prio=%d] FAULT RECOVERY sample=%d resp=%lld ns",
-                      PRIO_ACTUATOR, value, static_cast<long long>(resp_ns));
-        }
-
-        int64_t exec_ns = cycles_to_ns(ClockCycles() - c0);
-        g_act_wcet_ns     = max(g_act_wcet_ns, exec_ns);
-        g_act_max_resp_ns = max(g_act_max_resp_ns, resp_ns);
-        g_act_count++;
-
-        pthread_mutex_unlock(&g_loc_mutex);
-    }
-    return nullptr;
-}
-
-// ===================== MEMBER 2: SAFETY WATCHDOG (PRIO 29) =====================
-void* watchdog(void*) {
-    setup_thread(PRIO_WATCHDOG); // Safety liveness monitor priority (29)
-    uint32_t last_hb = 0;
-
-    while (!g_stop) {
-        sleep_ns(WATCHDOG_MS * 1000000L);
-        if (g_stop) break;
-
-        uint32_t cur_hb = g_heartbeat.load();
-        if (cur_hb == last_hb && cur_hb > 0) {
-            g_wd_alerts++;
-            log_event("[WATCHDOG ALERT prio=%d] Liveness stall at heartbeat=%u!",
-                      PRIO_WATCHDOG, static_cast<unsigned>(cur_hb));
-        }
-        last_hb = cur_hb;
-    }
-    return nullptr;
 }
 
 // ===================== PRODUCER (periodic timer) =====================
@@ -635,13 +529,9 @@ void* producer(void*) {
     ConnectDetach(coid);
     ChannelDestroy(chid);
     g_stop = true;
-
-    // Wake all blocked threads cleanly on shutdown
     sem_post(&g_data_sem);
     sem_post(&g_stress_sem);
-    pthread_mutex_lock(&g_loc_mutex);
-    pthread_cond_broadcast(&g_act_cond);
-    pthread_mutex_unlock(&g_loc_mutex);
+    actuator_shutdown(); // [Member 2 Hook 3]
     return nullptr;
 }
 
@@ -671,9 +561,7 @@ void* consumer(void* arg) {
             if (g_stop) break;
             continue;
         }
-
-        // Feed Member 2's safety watchdog heartbeat
-        g_heartbeat.fetch_add(1);
+        g_heartbeat.fetch_add(1); // [Member 2 Hook 4]
 
         // ---- 1. read the ring buffer ----
         ring_lock();
@@ -983,6 +871,7 @@ int main() {
     sem_init(&g_data_sem, 0, 0);
     sem_init(&g_stress_sem, 0, 0);
 
+    actuator_init(); // [Member 2 Hook 5]
     g_loc.good_ns = now_ns();
     link_get(g_actuator);
     link_get(g_broker);
@@ -1010,7 +899,6 @@ int main() {
 
     print_event_log();
     write_log(rows);
-    pthread_cond_destroy(&g_act_cond);
     pthread_mutex_destroy(&g_loc_mutex);
     pthread_mutex_destroy(&g_ring_mutex);
     sem_destroy(&g_data_sem);

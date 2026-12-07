@@ -10,12 +10,13 @@ endif
 
 OUT := build/$(MODE)
 BIN := $(OUT)/$(MODULE)
+SRCS := $(wildcard *.cpp)
 
 all: $(BIN)
 
-$(BIN): $(MODULE).cpp ../common/uc_mercy_ipc.h
+$(BIN): $(SRCS) $(wildcard *.h) ../common/uc_mercy_ipc.h
 	mkdir -p $(OUT)
-	$(CXX) $(CXXFLAGS) -o $@ $< $(LDLIBS)
+	$(CXX) $(CXXFLAGS) -o $@ $(filter %.cpp,$^) $(LDLIBS)
 
  # type "make clean" to remove all build folders
 clean:
