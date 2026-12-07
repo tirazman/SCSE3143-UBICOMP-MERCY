@@ -9,7 +9,9 @@
 | sensor_node | gps_logger | 500 | 4000 (set) | 500 | 10 |
 | actuator_ctrl | Member 2 | TODO | TODO | TODO | TODO |
 | security_broker | Member 3 | TODO | TODO | TODO | TODO |
-| telemetry | Member 4 | TODO | TODO | TODO | TODO |
+| telemetry | receiver | event-driven | Ci | 2 | 9 |
+| telemetry | aggregator | 1000 | Ci | 1000 | 8 |
+| telemetry | forwarder | 500 | Ci | 500 | 7 |
 
 Ci = WCET = the largest processing time seen in the run (ClockCycles).
 Producer Ci covers simulate() and the ring buffer write, and excludes the demo sleep and lock wait.

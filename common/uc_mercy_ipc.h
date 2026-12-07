@@ -15,6 +15,7 @@ using namespace std;   // only applies inside ubicomp, so other members' code is
 // Names used with name_attach() (server) and name_open() (client)
 constexpr const char* ACTUATOR_NAME = "ucActuator"; // part that acts on the fall (Member 2)
 constexpr const char* BROKER_NAME   = "ucBroker";  // part that checks the alert (Member 3)
+constexpr const char* TELEMETRY_NAME = "ucTelemetry"; // Member 4
 
 // Pulse codes (user codes start at _PULSE_CODE_MINAVAIL)
 constexpr int PULSE_FALL_DETECTED = _PULSE_CODE_MINAVAIL + 0; // fall happened, value = peak g x 1000 (based on paper)
