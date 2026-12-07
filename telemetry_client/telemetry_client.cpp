@@ -273,7 +273,7 @@ void* receiver(void* arg) {
     uint32_t count = 0;
     while (true) {
         _msg_info info;
-        int rcvid = MsgReceive(att->chp->chid, &buf, sizeof buf, &info);
+        int rcvid = MsgReceive(att->chid, &buf, sizeof buf, &info);
         uint64_t t_recv = now_ns();
         uint64_t c0 = ClockCycles();       // start of Ci measurement
 
