@@ -35,7 +35,7 @@ const int     RUN_SECONDS = 30;                    // auto-stop
 const int     BUFFER_SIZE = 64;
 const double  DEADLINE_MS = 10.0;                  // Di
 const int64_t DEADLINE_NS = static_cast<int64_t>(DEADLINE_MS * 1e6);
-const bool    USE_NOMINAL_RELEASE = true;
+const bool    USE_NOMINAL_RELEASE = false;
 
 // Fall thresholds from Tseng et al. (2025)
 const double TRIGGER_G      = 0.8;      // SVM below this starts a check (state 1)
