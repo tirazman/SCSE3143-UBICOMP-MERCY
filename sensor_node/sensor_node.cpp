@@ -35,7 +35,7 @@ const int     RUN_SECONDS = 30;                    // auto-stop
 const int     BUFFER_SIZE = 64;
 const double  DEADLINE_MS = 10.0;                  // Di
 const int64_t DEADLINE_NS = static_cast<int64_t>(DEADLINE_MS * 1e6);
-const bool    USE_NOMINAL_RELEASE = true;
+const bool    USE_NOMINAL_RELEASE = false;
 
 // Fall thresholds from Tseng et al. (2025)
 const double TRIGGER_G      = 0.8;      // SVM below this starts a check (state 1)
@@ -76,6 +76,7 @@ const bool GPS_IN_FIRST_HALF = false;
 
 const int      TOTAL_SAMPLES = RUN_SECONDS * 1000 / PERIOD_MS;
 const int      TIMER_PULSE   = _PULSE_CODE_MINAVAIL + 10;
+const int      ACT_STOP_PULSE = _PULSE_CODE_MINAVAIL + 11;   // tells the pulse receiver to exit
 const uint64_t RETRY_NS      = 1000000000ull;   // retry name_open at most once per second
 
 #ifdef BASELINE
@@ -211,7 +212,7 @@ double tilt_deg(double ax, double ay, double az) {
 
 // ---- System Profiler markers ----
 const int EV_SAMPLE_START = 1, EV_SAMPLE_END = 2, EV_LOCK_WAIT = 3,
-          EV_LOCK_GOT = 4, EV_FALL = 5;
+          EV_LOCK_GOT = 4, EV_FALL = 5, EV_PULSE_TX = 7, EV_PULSE_RX = 8;
 
 void trace_mark(int code, const char* what, uint32_t n) {
 #ifdef _NTO_TRACE_INSERTUSRSTREVENT
@@ -387,8 +388,13 @@ int gps_check(const Sample& s, SharedLoc& loc) {
 
 // ===================== PULSE AND MESSAGE SENDING =====================
 struct Link { int coid; uint64_t last_try; const char* name; };
-Link g_actuator = {-1, 0, ubicomp::ACTUATOR_NAME};
 Link g_broker   = {-1, 0, ubicomp::BROKER_NAME};
+
+// Private channel INSIDE sensor_node: consumer --MsgSendPulse--> actuator pulse receiver.
+// (Same process, so no name_attach is needed; both ids are created in main().)
+int g_act_chid = -1;
+int g_act_coid = -1;
+atomic<int> g_pulses_tx{0}, g_pulses_rx{0};
 
 int link_get(Link& l) {
     if (l.coid != -1) return l.coid;
@@ -399,17 +405,48 @@ int link_get(Link& l) {
     return l.coid;
 }
 
+// The pulse is non-blocking: the consumer never waits for the actuator.
+// It carries priority PRIO_ACTUATOR, so the receiver runs at actuator priority.
 const char* send_pulse(int code, int value) {
-    actuator_trigger(code, value, g_loc.lat, g_loc.lon); // [Member 2 Hook 2]
-
-    int coid = link_get(g_actuator);
-    if (coid != -1) {
-        if (MsgSendPulse(coid, PRIO_CONSUMER, code, value) != -1) return "yes";
-        name_close(coid);
-        g_actuator.coid = -1;
+    trace_mark(EV_PULSE_TX, "pulse_tx", static_cast<uint32_t>(value));
+    if (g_act_coid != -1 &&
+        MsgSendPulse(g_act_coid, PRIO_ACTUATOR, code, value) != -1) {
+        g_pulses_tx.fetch_add(1);
+        return "yes";
     }
-    log_event("pulse would be sent (code %d, value %d)", code, value);
+    // Safety fallback: never lose an emergency. Trigger the actuator directly.
+    log_event("pulse send failed (errno %d), direct trigger (code %d, value %d)",
+              errno, code, value);
+    pthread_mutex_lock(&g_loc_mutex);
+    double lat = g_loc.lat, lon = g_loc.lon;
+    pthread_mutex_unlock(&g_loc_mutex);
+    actuator_trigger(code, value, lat, lon);
     return "fallback";
+}
+
+// Receives the pulses and wakes Member 2's actuator_ctrl (condition variable).
+void* actuator_pulse_rx(void*) {
+    setup_thread(PRIO_ACTUATOR);
+    while (true) {
+        _pulse pulse;
+        if (MsgReceivePulse(g_act_chid, &pulse, sizeof pulse, nullptr) == -1) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pulse.code == ACT_STOP_PULSE) break;
+        if (pulse.code != ubicomp::PULSE_FALL_DETECTED &&
+            pulse.code != ubicomp::PULSE_ANOMALY &&
+            pulse.code != ubicomp::PULSE_SENSOR_FAULT) continue;
+
+        int value = pulse.value.sival_int;
+        trace_mark(EV_PULSE_RX, "pulse_rx", static_cast<uint32_t>(value));
+        pthread_mutex_lock(&g_loc_mutex);          // consistent read of the location
+        double lat = g_loc.lat, lon = g_loc.lon;
+        pthread_mutex_unlock(&g_loc_mutex);
+        actuator_trigger(pulse.code, value, lat, lon);   // [Member 2 Hook 2]
+        g_pulses_rx.fetch_add(1);
+    }
+    return nullptr;
 }
 
 int send_alert(ubicomp::AlertType type, uint32_t seq, float peak,
@@ -873,14 +910,23 @@ int main() {
 
     actuator_init(); // [Member 2 Hook 5]
     g_loc.good_ns = now_ns();
-    link_get(g_actuator);
     link_get(g_broker);
+
+    // private channel + connection for the consumer -> actuator pulse
+    g_act_chid = ChannelCreate(_NTO_CHF_PRIVATE);
+    g_act_coid = (g_act_chid == -1) ? -1
+               : ConnectAttach(0, 0, g_act_chid, _NTO_SIDE_CHANNEL, 0);
+    if (g_act_chid == -1 || g_act_coid == -1) {
+        perror("actuator channel setup failed");
+        return EXIT_FAILURE;
+    }
 
     vector<Row> rows;
     rows.reserve(TOTAL_SAMPLES);
 
-    pthread_t t_actuator, t_watchdog, t_consumer, t_stress, t_logger, t_producer;
-    if (pthread_create(&t_actuator, nullptr, actuator_ctrl, nullptr) != 0 ||
+    pthread_t t_actuator, t_watchdog, t_consumer, t_stress, t_logger, t_producer, t_pulse_rx;
+    if (pthread_create(&t_pulse_rx, nullptr, actuator_pulse_rx, nullptr) != 0 ||
+        pthread_create(&t_actuator, nullptr, actuator_ctrl, nullptr) != 0 ||
         pthread_create(&t_watchdog, nullptr, watchdog,      nullptr) != 0 ||
         pthread_create(&t_consumer, nullptr, consumer,      &rows)   != 0 ||
         pthread_create(&t_stress,   nullptr, stress,        nullptr) != 0 ||
@@ -892,12 +938,18 @@ int main() {
 
     pthread_join(t_producer, nullptr);
     pthread_join(t_consumer, nullptr);
+    MsgSendPulse(g_act_coid, PRIO_ACTUATOR, ACT_STOP_PULSE, 0);   // no more alerts: stop receiver
+    pthread_join(t_pulse_rx, nullptr);
+    ConnectDetach(g_act_coid);
+    ChannelDestroy(g_act_chid);
     pthread_join(t_actuator, nullptr);
     pthread_join(t_watchdog, nullptr);
     pthread_join(t_stress,   nullptr);
     pthread_join(t_logger,   nullptr);
 
     print_event_log();
+    printf("pulses: sent=%d received_by_actuator_path=%d\n",
+           g_pulses_tx.load(), g_pulses_rx.load());
     write_log(rows);
     pthread_mutex_destroy(&g_loc_mutex);
     pthread_mutex_destroy(&g_ring_mutex);
