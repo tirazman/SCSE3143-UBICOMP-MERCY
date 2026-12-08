@@ -9,7 +9,7 @@
 | sensor_node | gps_logger | 500 | 4000 (set) | 500 | 10 |
 | actuator_ctrl | actuator | event-driven (10 ms min inter-arrival) | 19.19 (measured max) | 10 | 30 |
 | actuator_ctrl | watchdog | 500 | measure (from QNX run) | 500 | 29 |
-| security_broker | Member 3 | TODO | TODO | TODO | TODO |
+| security_broker | ipc_security_broker (Member 3) | event-driven (10 ms min inter-arrival) | <max_proc_ns / 1000> (measured max) | 10 | 27 |
 | telemetry | receiver | event-driven | Ci | 2 | 9 |
 | telemetry | aggregator | 1000 | Ci | 1000 | 8 |
 | telemetry | forwarder | 500 | Ci | 500 | 7 |
